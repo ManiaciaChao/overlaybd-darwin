@@ -43,6 +43,8 @@ mod native {
     /// be mounted yet, which is the transient state of a fresh FSKit volume.
     const NOT_READY: i32 = 0xF8DA_000A_u32 as i32;
     /// `kDAReturnBusy` from `DADissenter.h`: the volume is mounted already.
+    /// Only meaningful on this mount path: unmounting goes through
+    /// `diskutil unmount` and `umount`, where a busy volume stays an error.
     const BUSY: i32 = 0xF8DA_0002_u32 as i32;
     /// How long to let a not-ready volume settle before asking again.
     const NOT_READY_RETRY_SECS: f64 = 1.0;
