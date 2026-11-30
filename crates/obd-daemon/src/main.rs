@@ -293,7 +293,12 @@ async fn main() -> Result<()> {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break,
             accepted = async { match &tcp { Some(listener) => listener.accept().await, None => std::future::pending().await } } => {
-                let (mut stream, address) = accepted?;
+                let (mut stream, address) = match accepted {
+                    Ok(accepted) => accepted,
+                    // A transient accept failure must not end the daemon: the
+                    // store stays alive and every later call would be refused.
+                    Err(e) => { eprintln!("IPC accept: {e:#}"); tokio::time::sleep(Duration::from_millis(100)).await; continue; }
+                };
                 if !address.ip().is_loopback() { continue; }
                 let Ok(permit) = limit.clone().try_acquire_owned() else { continue; };
                 sequence = sequence.checked_add(1).context("session sequence exhausted")?;
@@ -313,8 +318,17 @@ async fn main() -> Result<()> {
                 });
             }
             accepted = listener.accept() => {
-                let (stream, _) = accepted?;
-                if stream.peer_cred()?.uid() != unsafe { libc::geteuid() } { continue; }
+                let (stream, _) = match accepted {
+                    Ok(accepted) => accepted,
+                    Err(e) => { eprintln!("IPC accept: {e:#}"); tokio::time::sleep(Duration::from_millis(100)).await; continue; }
+                };
+                // A client that connects and closes before its first frame makes
+                // peer_cred fail with ENOTCONN; that must not end the daemon.
+                let uid = match stream.peer_cred() {
+                    Ok(credentials) => credentials.uid(),
+                    Err(e) => { eprintln!("IPC peer credential: {e:#}"); continue; }
+                };
+                if uid != unsafe { libc::geteuid() } { continue; }
                 let Ok(permit) = limit.clone().try_acquire_owned() else { drop(stream); continue; };
                 sequence = sequence.checked_add(1).context("session sequence exhausted")?;
                 let owner = sequence; let state = store.clone(); let devices = devices.clone();
@@ -327,10 +341,17 @@ async fn main() -> Result<()> {
         }
     }
     // Unreleased RAW leases remain durable and block snapshots after restart.
-    store.lock().await.checkpoint()?;
-    std::fs::remove_file(socket)?;
-    if tcp.is_some() {
-        std::fs::remove_file(endpoint.join("connection.json"))?;
+    let checkpoint = store.lock().await.checkpoint();
+    // A socket path left behind refuses every later connect until the next
+    // start removes it, so release it before surfacing a checkpoint failure.
+    if let Err(e) = std::fs::remove_file(&socket) {
+        eprintln!("IPC socket cleanup {}: {e:#}", socket.display());
     }
+    if tcp.is_some() {
+        if let Err(e) = std::fs::remove_file(endpoint.join("connection.json")) {
+            eprintln!("IPC endpoint cleanup: {e:#}");
+        }
+    }
+    checkpoint?;
     Ok(())
 }

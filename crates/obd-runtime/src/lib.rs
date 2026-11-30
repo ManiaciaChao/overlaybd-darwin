@@ -466,10 +466,21 @@ fn control(dir: &Path, op: Value) -> Result<Value> {
         s.write_all(&data)?;
         let mut size = [0; 4];
         s.read_exact(&mut size)?;
-        let n = u32::from_be_bytes(size) as usize;
-        ensure!(n > 0 && n <= 1048576, "invalid frame");
-        let mut data = vec![0; n];
-        s.read_exact(&mut data)?;
+        // Chained frames carry 0x8000_0000 in every header but the last.
+        let mut data = Vec::new();
+        loop {
+            let header = u32::from_be_bytes(size);
+            let n = (header & !(1 << 31)) as usize;
+            ensure!(n > 0 && n <= 1048576, "invalid frame");
+            ensure!(data.len() + n <= 64 * 1024 * 1024, "message too large");
+            let offset = data.len();
+            data.resize(offset + n, 0);
+            s.read_exact(&mut data[offset..])?;
+            if header & (1 << 31) == 0 {
+                break;
+            }
+            s.read_exact(&mut size)?;
+        }
         let value: Value = serde_json::from_slice(&data)?;
         ensure!(
             value["version"] == 1 && value["error"].is_null(),
