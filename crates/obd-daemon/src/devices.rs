@@ -17,6 +17,12 @@ const OBSERVE_TIMEOUT: Duration = Duration::from_secs(90);
 /// Disk Arbitration and the module's `loadResource`. A slow host must not be
 /// mistaken for a broken device, so the mount command gets its own budget.
 const MOUNT_TIMEOUT: Duration = Duration::from_secs(240);
+/// After a command is abandoned at its deadline the presentation it started
+/// may still be settling, so re-observe before declaring the device failed.
+/// Bounded as a whole: each observation has its own timeout, and a device that
+/// has not appeared within this budget is reported as failed.
+const SETTLE_BUDGET: Duration = Duration::from_secs(60);
+const SETTLE_INTERVAL: Duration = Duration::from_secs(3);
 
 async fn run(program: &str, args: &[&str]) -> Result<Vec<u8>> {
     run_within(program, args, OBSERVE_TIMEOUT).await
@@ -106,6 +112,32 @@ async fn settled_mount(proxy: &Path) -> bool {
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
     false
+}
+
+/// A device create can be cut off at a command deadline while the presentation
+/// it set in motion is still settling. Disk Arbitration reports
+/// `kDAReturnNotReady` (0xF8DA000A) for a volume that exists but cannot be
+/// mounted yet, which is a transient state rather than a failure. Poll until
+/// both layers agree the device is present, and report the device as presented
+/// when they do; return `None` only when it never becomes present.
+async fn settle_presentation(mut record: Value) -> Option<Value> {
+    let deadline = tokio::time::Instant::now() + SETTLE_BUDGET;
+    loop {
+        if let Ok(observed) = observe(&record).await {
+            if let Some(disk) = observed["device_path"].as_str() {
+                record["device_path"] = json!(disk);
+                record["state"] = json!("presented");
+                if let Some(object) = record.as_object_mut() {
+                    object.remove("error");
+                }
+                return Some(record);
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return None;
+        }
+        tokio::time::sleep(SETTLE_INTERVAL).await;
+    }
 }
 
 fn source_path(source: &str) -> Result<PathBuf> {
@@ -662,11 +694,30 @@ pub async fn execute(store: Arc<Mutex<Store>>, op: Operation) -> Result<Value> {
                 Ok::<_, anyhow::Error>(record.clone())
             }
             .await;
-            if let Err(e) = &result {
-                record["error"] = json!(format!("{e:#}"));
-                record["state"] = json!("needs_attention");
-                save(&store, dev_id, &record).await?;
-            }
+            let result = match result {
+                Err(e) => {
+                    // A command can be abandoned at its deadline while the
+                    // mount it drove is still settling: the FSKit volume and
+                    // its attachments exist, but Disk Arbitration answers
+                    // kDAReturnNotReady (0xF8DA000A) for a while yet. Record
+                    // what is actually there instead of declaring a failure
+                    // the device may not have.
+                    let settled = settle_presentation(record.clone()).await;
+                    match settled {
+                        Some(presented) => {
+                            save(&store, dev_id, &presented).await?;
+                            Ok(presented)
+                        }
+                        None => {
+                            record["error"] = json!(format!("{e:#}"));
+                            record["state"] = json!("needs_attention");
+                            save(&store, dev_id, &record).await?;
+                            Err(e)
+                        }
+                    }
+                }
+                Ok(created) => Ok(created),
+            };
             result
         }
         Operation::DeviceDelete { dev_id } => {
