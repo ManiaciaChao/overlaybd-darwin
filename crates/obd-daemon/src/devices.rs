@@ -10,13 +10,29 @@ use std::{
 };
 use tokio::{io::AsyncWriteExt, process::Command, sync::Mutex};
 
+/// Observation helpers answer from in-memory state and are expected to be fast.
+const OBSERVE_TIMEOUT: Duration = Duration::from_secs(90);
+/// Establishing an FSKit mount can take far longer on a loaded host: the
+/// extension is launched on demand and the code path runs through fskitd,
+/// Disk Arbitration and the module's `loadResource`. A slow host must not be
+/// mistaken for a broken device, so the mount command gets its own budget.
+const MOUNT_TIMEOUT: Duration = Duration::from_secs(240);
+
 async fn run(program: &str, args: &[&str]) -> Result<Vec<u8>> {
+    run_within(program, args, OBSERVE_TIMEOUT).await
+}
+async fn run_within(program: &str, args: &[&str], limit: Duration) -> Result<Vec<u8>> {
     let result = tokio::time::timeout(
-        Duration::from_secs(90),
+        limit,
         Command::new(program).args(args).kill_on_drop(true).output(),
     )
     .await
-    .context("system command timed out; inspect device status")??;
+    .with_context(|| {
+        format!(
+            "{program} timed out after {}s; inspect device status",
+            limit.as_secs()
+        )
+    })??;
     ensure!(
         result.status.success(),
         "{program}: {}{}",
@@ -76,6 +92,20 @@ fn mount_source(path: &Path) -> Result<Option<String>> {
 #[cfg(not(target_os = "macos"))]
 fn mount_source(_: &Path) -> Result<Option<String>> {
     bail!("ENOTSUP: macOS device backend")
+}
+
+/// Whether the proxy has settled into a live FSKit mount. Used after a mount
+/// command is abandoned at its deadline: the mount may still complete, and
+/// treating that as failure would strand a healthy device in needs_attention.
+#[cfg(target_os = "macos")]
+async fn settled_mount(proxy: &Path) -> bool {
+    for _ in 0..30 {
+        if matches!(mount_source(proxy), Ok(Some(_))) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    false
 }
 
 fn source_path(source: &str) -> Result<PathBuf> {
@@ -582,7 +612,7 @@ pub async fn execute(store: Arc<Mutex<Store>>, op: Operation) -> Result<Value> {
             let result = async {
                 let proxy = PathBuf::from(text(&record, "proxy")?);
                 std::fs::create_dir_all(&proxy)?;
-                run(
+                let mounted = run_within(
                     "/sbin/mount",
                     &[
                         "-w", // Control receipts need directory writes; data access is enforced by lease + engine.
@@ -595,8 +625,19 @@ pub async fn execute(store: Arc<Mutex<Store>>, op: Operation) -> Result<Value> {
                         text(&record, "resource")?,
                         proxy.to_str().context("proxy path")?,
                     ],
+                    MOUNT_TIMEOUT,
                 )
-                .await?;
+                .await;
+                if let Err(e) = mounted {
+                    // A slow host can let mount(8) outlive its deadline while the
+                    // mount itself still takes effect. Only report the timeout
+                    // once the mount is verifiably absent, so a healthy device is
+                    // never recorded as needs_attention.
+                    ensure!(
+                        settled_mount(&proxy).await,
+                        "{e:#}: mount did not take effect"
+                    );
+                }
                 record["state"] = json!("attaching");
                 save(&store, dev_id, &record).await?;
                 let raw = proxy.join("disk.raw");
