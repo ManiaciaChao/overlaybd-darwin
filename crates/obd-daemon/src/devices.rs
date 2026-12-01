@@ -416,7 +416,8 @@ pub async fn execute(store: Arc<Mutex<Store>>, op: Operation) -> Result<Value> {
                     ensure!(
                         existing["image"] == image
                             && existing["read_only"].as_bool().unwrap_or(false) == read_only,
-                        "device ID already belongs to another image or access mode"
+                        "{}",
+                        occupied_device_id_error(dev_id, existing)
                     );
                 }
                 match s.image_fork_mode(&image) {
@@ -617,7 +618,8 @@ pub async fn execute(store: Arc<Mutex<Store>>, op: Operation) -> Result<Value> {
                     ensure!(
                         existing["image"] == image
                             && existing["read_only"].as_bool().unwrap_or(false) == read_only,
-                        "device ID already belongs to another image"
+                        "{}",
+                        occupied_device_id_error(dev_id, &existing)
                     );
                     ensure!(
                         existing["state"] == "presented",
@@ -759,13 +761,50 @@ pub async fn execute(store: Arc<Mutex<Store>>, op: Operation) -> Result<Value> {
             }
             .await;
             if let Err(e) = &result {
-                record["error"] = json!(format!("{e:#}"));
+                // The device could not be fully torn down, so its record must stay:
+                // the disk may still be attached and the image may still hold leases.
+                // Mark it `needs_attention` (the state every consumer already reads as
+                // "needs manual cleanup") instead of leaving a bare `detaching`.
+                let message = format!("{e:#}");
+                record["state"] = json!("needs_attention");
+                record["error"] = json!(message);
                 save(&store, dev_id, &record).await?;
+                // Say that the ID stays occupied: otherwise the only symptom is a
+                // later `create` failing with "belongs to another image", with
+                // nothing pointing at the failed delete that caused it.
+                let image = record["image"].as_str().unwrap_or("the image");
+                bail!("{}", delete_residue_error(dev_id, image, &message));
             }
             result
         }
         _ => bail!("not a device operation"),
     }
+}
+
+// A reused device ID is refused with the *occupant's* identity, so the operator can
+// see why: the usual cause is an earlier `device delete` that failed and left the
+// record behind, which is otherwise invisible from the new `create` call.
+fn occupied_device_id_error(dev_id: u32, existing: &Value) -> String {
+    format!(
+        "device ID {} already holds image {} ({}{}); delete it before reusing the ID",
+        dev_id,
+        existing["image"].as_str().unwrap_or("unknown"),
+        existing["state"].as_str().unwrap_or("unknown"),
+        existing["error"]
+            .as_str()
+            .map(|e| format!(", last error: {e}"))
+            .unwrap_or_default()
+    )
+}
+
+// A failed teardown must say that it left the record (and therefore the ID) in place,
+// rather than surfacing only the underlying disk error.
+fn delete_residue_error(dev_id: u32, image: &str, message: &str) -> String {
+    format!(
+        "device delete failed and device {dev_id} is still recorded; its ID remains \
+         occupied by {image} until this is resolved and `device delete {dev_id}` \
+         succeeds again: {message}"
+    )
 }
 
 #[cfg(test)]
@@ -1170,6 +1209,43 @@ mod tests {
             "disk4"
         ));
     }
+    #[test]
+    fn occupied_device_id_error_names_the_occupant_and_its_last_failure() {
+        // The opaque case that made a stale ID look like a bug in `create`:
+        // an earlier delete failed, so the record is still there.
+        let existing = json!({
+            "dev_id": 10998,
+            "image": "cows-21a5d0095f2a2a04-base-18e73543646e34a8",
+            "state": "needs_attention",
+            "error": "umount: Resource busy"
+        });
+        let message = occupied_device_id_error(10998, &existing);
+        assert!(message.contains("already holds image cows-21a5d0095f2a2a04-base"));
+        assert!(message.contains("needs_attention"));
+        assert!(message.contains("last error: umount: Resource busy"));
+        // Keeps the keyword `main.rs` maps to EBUSY for this class of error.
+        assert!(message.contains("already"));
+    }
+
+    #[test]
+    fn occupied_device_id_error_survives_a_sparse_record() {
+        let message = occupied_device_id_error(7, &json!({"dev_id": 7}));
+        assert!(message.contains("device ID 7"));
+        assert!(message.contains("unknown"));
+        assert!(!message.contains("last error"));
+    }
+
+    #[test]
+    fn delete_residue_error_states_that_the_id_is_still_taken() {
+        let message = delete_residue_error(10998, "cows-base", "umount: Resource busy");
+        assert!(message.contains("10998"));
+        assert!(message.contains("still recorded"));
+        assert!(message.contains("cows-base"));
+        assert!(message.contains("umount: Resource busy"));
+        // The operator needs the retry spelled out, not just the failure.
+        assert!(message.contains("device delete 10998"));
+    }
+
     #[test]
     fn only_whole_disks() {
         for s in ["/dev/disk0", "/dev/disk123"] {
