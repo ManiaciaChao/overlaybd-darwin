@@ -39,6 +39,16 @@ mod native {
         time::{Duration, Instant},
     };
 
+    /// `kDAReturnNotReady` from `DADissenter.h`: the volume exists but cannot
+    /// be mounted yet, which is the transient state of a fresh FSKit volume.
+    const NOT_READY: i32 = 0xF8DA_000A_u32 as i32;
+    /// `kDAReturnBusy` from `DADissenter.h`: the volume is mounted already.
+    /// Only meaningful on this mount path: unmounting goes through
+    /// `diskutil unmount` and `umount`, where a busy volume stays an error.
+    const BUSY: i32 = 0xF8DA_0002_u32 as i32;
+    /// How long to let a not-ready volume settle before asking again.
+    const NOT_READY_RETRY_SECS: f64 = 1.0;
+
     type Ref = *const c_void;
     type Callback = extern "C" fn(Ref, Ref, *mut c_void);
 
@@ -380,10 +390,42 @@ mod native {
             );
         }
         let deadline = Instant::now() + Duration::from_secs(90);
+        let mut retried_not_ready = false;
         loop {
             if let Some(status) = state.get() {
+                // A fresh FSKit volume is reported as kDAReturnNotReady until
+                // it settles: the volume exists, it just cannot be mounted
+                // yet. That is a wait, not a failure, so the request is
+                // repeated while the deadline still allows it.
+                if status == NOT_READY && Instant::now() < deadline {
+                    state.set(None);
+                    retried_not_ready = true;
+                    // Let the volume make progress before asking again. The
+                    // pause is bounded by the deadline so a volume that never
+                    // settles still fails at the same point it did before.
+                    let pause = NOT_READY_RETRY_SECS.min(
+                        deadline
+                            .saturating_duration_since(Instant::now())
+                            .as_secs_f64(),
+                    );
+                    unsafe { CFRunLoopRunInMode(mode.get(), pause, 1) };
+                    unsafe {
+                        DADiskMountWithArguments(
+                            disk.get(),
+                            url.get(),
+                            0,
+                            completed,
+                            (&state as *const Cell<Option<i32>>).cast_mut().cast(),
+                            arguments.as_ptr(),
+                        );
+                    }
+                    continue;
+                }
+                // Only a status seen after this loop itself retried can mean
+                // "already mounted by the attempt we just made". Before any
+                // retry, kDAReturnBusy is a real conflict to report.
                 ensure!(
-                    status == 0,
+                    status == 0 || (status == BUSY && retried_not_ready),
                     "Disk Arbitration mount failed (0x{:08X}); inspect device status",
                     status as u32
                 );

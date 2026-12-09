@@ -10,13 +10,35 @@ use std::{
 };
 use tokio::{io::AsyncWriteExt, process::Command, sync::Mutex};
 
+/// Observation helpers answer from in-memory state and are expected to be fast.
+const OBSERVE_TIMEOUT: Duration = Duration::from_secs(90);
+/// Establishing an FSKit mount can take far longer on a loaded host: the
+/// extension is launched on demand and the code path runs through fskitd,
+/// Disk Arbitration and the module's `loadResource`. A slow host must not be
+/// mistaken for a broken device, so the mount command gets its own budget.
+const MOUNT_TIMEOUT: Duration = Duration::from_secs(240);
+/// After a command is abandoned at its deadline the presentation it started
+/// may still be settling, so re-observe before declaring the device failed.
+/// Bounded as a whole: each observation has its own timeout, and a device that
+/// has not appeared within this budget is reported as failed.
+const SETTLE_BUDGET: Duration = Duration::from_secs(60);
+const SETTLE_INTERVAL: Duration = Duration::from_secs(3);
+
 async fn run(program: &str, args: &[&str]) -> Result<Vec<u8>> {
+    run_within(program, args, OBSERVE_TIMEOUT).await
+}
+async fn run_within(program: &str, args: &[&str], limit: Duration) -> Result<Vec<u8>> {
     let result = tokio::time::timeout(
-        Duration::from_secs(90),
+        limit,
         Command::new(program).args(args).kill_on_drop(true).output(),
     )
     .await
-    .context("system command timed out; inspect device status")??;
+    .with_context(|| {
+        format!(
+            "{program} timed out after {}s; inspect device status",
+            limit.as_secs()
+        )
+    })??;
     ensure!(
         result.status.success(),
         "{program}: {}{}",
@@ -76,6 +98,46 @@ fn mount_source(path: &Path) -> Result<Option<String>> {
 #[cfg(not(target_os = "macos"))]
 fn mount_source(_: &Path) -> Result<Option<String>> {
     bail!("ENOTSUP: macOS device backend")
+}
+
+/// Whether the proxy has settled into a live FSKit mount. Used after a mount
+/// command is abandoned at its deadline: the mount may still complete, and
+/// treating that as failure would strand a healthy device in needs_attention.
+#[cfg(target_os = "macos")]
+async fn settled_mount(proxy: &Path) -> bool {
+    for _ in 0..30 {
+        if matches!(mount_source(proxy), Ok(Some(_))) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    false
+}
+
+/// A device create can be cut off at a command deadline while the presentation
+/// it set in motion is still settling. Disk Arbitration reports
+/// `kDAReturnNotReady` (0xF8DA000A) for a volume that exists but cannot be
+/// mounted yet, which is a transient state rather than a failure. Poll until
+/// both layers agree the device is present, and report the device as presented
+/// when they do; return `None` only when it never becomes present.
+async fn settle_presentation(mut record: Value) -> Option<Value> {
+    let deadline = tokio::time::Instant::now() + SETTLE_BUDGET;
+    loop {
+        if let Ok(observed) = observe(&record).await {
+            if let Some(disk) = observed["device_path"].as_str() {
+                record["device_path"] = json!(disk);
+                record["state"] = json!("presented");
+                if let Some(object) = record.as_object_mut() {
+                    object.remove("error");
+                }
+                return Some(record);
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return None;
+        }
+        tokio::time::sleep(SETTLE_INTERVAL).await;
+    }
 }
 
 fn source_path(source: &str) -> Result<PathBuf> {
@@ -354,7 +416,8 @@ pub async fn execute(store: Arc<Mutex<Store>>, op: Operation) -> Result<Value> {
                     ensure!(
                         existing["image"] == image
                             && existing["read_only"].as_bool().unwrap_or(false) == read_only,
-                        "device ID already belongs to another image or access mode"
+                        "{}",
+                        occupied_device_id_error(dev_id, existing)
                     );
                 }
                 match s.image_fork_mode(&image) {
@@ -555,7 +618,8 @@ pub async fn execute(store: Arc<Mutex<Store>>, op: Operation) -> Result<Value> {
                     ensure!(
                         existing["image"] == image
                             && existing["read_only"].as_bool().unwrap_or(false) == read_only,
-                        "device ID already belongs to another image"
+                        "{}",
+                        occupied_device_id_error(dev_id, &existing)
                     );
                     ensure!(
                         existing["state"] == "presented",
@@ -582,7 +646,7 @@ pub async fn execute(store: Arc<Mutex<Store>>, op: Operation) -> Result<Value> {
             let result = async {
                 let proxy = PathBuf::from(text(&record, "proxy")?);
                 std::fs::create_dir_all(&proxy)?;
-                run(
+                let mounted = run_within(
                     "/sbin/mount",
                     &[
                         "-w", // Control receipts need directory writes; data access is enforced by lease + engine.
@@ -595,8 +659,19 @@ pub async fn execute(store: Arc<Mutex<Store>>, op: Operation) -> Result<Value> {
                         text(&record, "resource")?,
                         proxy.to_str().context("proxy path")?,
                     ],
+                    MOUNT_TIMEOUT,
                 )
-                .await?;
+                .await;
+                if let Err(e) = mounted {
+                    // A slow host can let mount(8) outlive its deadline while the
+                    // mount itself still takes effect. Only report the timeout
+                    // once the mount is verifiably absent, so a healthy device is
+                    // never recorded as needs_attention.
+                    ensure!(
+                        settled_mount(&proxy).await,
+                        "{e:#}: mount did not take effect"
+                    );
+                }
                 record["state"] = json!("attaching");
                 save(&store, dev_id, &record).await?;
                 let raw = proxy.join("disk.raw");
@@ -621,11 +696,30 @@ pub async fn execute(store: Arc<Mutex<Store>>, op: Operation) -> Result<Value> {
                 Ok::<_, anyhow::Error>(record.clone())
             }
             .await;
-            if let Err(e) = &result {
-                record["error"] = json!(format!("{e:#}"));
-                record["state"] = json!("needs_attention");
-                save(&store, dev_id, &record).await?;
-            }
+            let result = match result {
+                Err(e) => {
+                    // A command can be abandoned at its deadline while the
+                    // mount it drove is still settling: the FSKit volume and
+                    // its attachments exist, but Disk Arbitration answers
+                    // kDAReturnNotReady (0xF8DA000A) for a while yet. Record
+                    // what is actually there instead of declaring a failure
+                    // the device may not have.
+                    let settled = settle_presentation(record.clone()).await;
+                    match settled {
+                        Some(presented) => {
+                            save(&store, dev_id, &presented).await?;
+                            Ok(presented)
+                        }
+                        None => {
+                            record["error"] = json!(format!("{e:#}"));
+                            record["state"] = json!("needs_attention");
+                            save(&store, dev_id, &record).await?;
+                            Err(e)
+                        }
+                    }
+                }
+                Ok(created) => Ok(created),
+            };
             result
         }
         Operation::DeviceDelete { dev_id } => {
@@ -667,13 +761,50 @@ pub async fn execute(store: Arc<Mutex<Store>>, op: Operation) -> Result<Value> {
             }
             .await;
             if let Err(e) = &result {
-                record["error"] = json!(format!("{e:#}"));
+                // The device could not be fully torn down, so its record must stay:
+                // the disk may still be attached and the image may still hold leases.
+                // Mark it `needs_attention` (the state every consumer already reads as
+                // "needs manual cleanup") instead of leaving a bare `detaching`.
+                let message = format!("{e:#}");
+                record["state"] = json!("needs_attention");
+                record["error"] = json!(message);
                 save(&store, dev_id, &record).await?;
+                // Say that the ID stays occupied: otherwise the only symptom is a
+                // later `create` failing with "belongs to another image", with
+                // nothing pointing at the failed delete that caused it.
+                let image = record["image"].as_str().unwrap_or("the image");
+                bail!("{}", delete_residue_error(dev_id, image, &message));
             }
             result
         }
         _ => bail!("not a device operation"),
     }
+}
+
+// A reused device ID is refused with the *occupant's* identity, so the operator can
+// see why: the usual cause is an earlier `device delete` that failed and left the
+// record behind, which is otherwise invisible from the new `create` call.
+fn occupied_device_id_error(dev_id: u32, existing: &Value) -> String {
+    format!(
+        "device ID {} already holds image {} ({}{}); delete it before reusing the ID",
+        dev_id,
+        existing["image"].as_str().unwrap_or("unknown"),
+        existing["state"].as_str().unwrap_or("unknown"),
+        existing["error"]
+            .as_str()
+            .map(|e| format!(", last error: {e}"))
+            .unwrap_or_default()
+    )
+}
+
+// A failed teardown must say that it left the record (and therefore the ID) in place,
+// rather than surfacing only the underlying disk error.
+fn delete_residue_error(dev_id: u32, image: &str, message: &str) -> String {
+    format!(
+        "device delete failed and device {dev_id} is still recorded; its ID remains \
+         occupied by {image} until this is resolved and `device delete {dev_id}` \
+         succeeds again: {message}"
+    )
 }
 
 #[cfg(test)]
@@ -1078,6 +1209,43 @@ mod tests {
             "disk4"
         ));
     }
+    #[test]
+    fn occupied_device_id_error_names_the_occupant_and_its_last_failure() {
+        // The opaque case that made a stale ID look like a bug in `create`:
+        // an earlier delete failed, so the record is still there.
+        let existing = json!({
+            "dev_id": 10998,
+            "image": "cows-21a5d0095f2a2a04-base-18e73543646e34a8",
+            "state": "needs_attention",
+            "error": "umount: Resource busy"
+        });
+        let message = occupied_device_id_error(10998, &existing);
+        assert!(message.contains("already holds image cows-21a5d0095f2a2a04-base"));
+        assert!(message.contains("needs_attention"));
+        assert!(message.contains("last error: umount: Resource busy"));
+        // Keeps the keyword `main.rs` maps to EBUSY for this class of error.
+        assert!(message.contains("already"));
+    }
+
+    #[test]
+    fn occupied_device_id_error_survives_a_sparse_record() {
+        let message = occupied_device_id_error(7, &json!({"dev_id": 7}));
+        assert!(message.contains("device ID 7"));
+        assert!(message.contains("unknown"));
+        assert!(!message.contains("last error"));
+    }
+
+    #[test]
+    fn delete_residue_error_states_that_the_id_is_still_taken() {
+        let message = delete_residue_error(10998, "cows-base", "umount: Resource busy");
+        assert!(message.contains("10998"));
+        assert!(message.contains("still recorded"));
+        assert!(message.contains("cows-base"));
+        assert!(message.contains("umount: Resource busy"));
+        // The operator needs the retry spelled out, not just the failure.
+        assert!(message.contains("device delete 10998"));
+    }
+
     #[test]
     fn only_whole_disks() {
         for s in ["/dev/disk0", "/dev/disk123"] {
