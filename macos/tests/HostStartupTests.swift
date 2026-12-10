@@ -41,6 +41,9 @@ final class StartupBackend: Backend {
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
     }
     override func stopWhenDetached() async throws { stopped = true }
+    override func initializeNewImage(_ image: String, deviceID: UInt32) async throws {
+        _ = try await cli(["device", "delete", String(deviceID)])
+    }
     override func cli(_ args: [String]) async throws -> Data {
         calls.append(args)
         let result: Any
@@ -50,6 +53,9 @@ final class StartupBackend: Backend {
         case ["snapshot", "list"]: result = [] as [String]
         case ["snapshot", "create"]:
             if snapshotFails { throw CommandFailure(message: "snapshot failed") }
+            result = [:] as [String: String]
+        case ["image", "create"]:
+            createdImages.append(args[2])
             result = [:] as [String: String]
         case ["image", "fork"]:
             if forkFails { throw CommandFailure(message: "fork failed") }
@@ -257,7 +263,100 @@ struct HostStartupTests {
                      "quick fork uses the inspected image, even with a different navigation selection")
         print("PASS: inspector snapshot and quick fork target the inspected image independently of navigation")
     }
+    @MainActor static func mountFolderPreferences() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("obd-mount-folder-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let home = root.appendingPathComponent("library")
+        let backend = StartupBackend(home: home)
+        try await backend.start()
+        try Data(#"{"restoreMounts":true,"mountedImages":["a"]}"#.utf8).write(to: home.appendingPathComponent("library.json"))
+        let first = LibraryModel(backend: backend)
+        try first.loadNotes()
+        first.serviceReady = true
+        precondition(first.notes.mountFolderPath == nil && first.effectiveMountFolderPath == backend.defaultMountFolder.path)
+
+        let custom = root.appendingPathComponent("External Prefix 名称")
+        try FileManager.default.createDirectory(at: custom, withIntermediateDirectories: false)
+        first.setMountFolder(custom.path)
+
+        let reopenedBackend = StartupBackend(home: home)
+        let model = LibraryModel(backend: reopenedBackend)
+        try model.loadNotes()
+        model.serviceReady = true
+        model.extensionEnabled = true
+        precondition(model.effectiveMountFolderPath == custom.path)
+        await model.refresh()
+        await model.restoreMountsIfNeeded()
+        func expectedMount(_ image: String, name: String, in folder: URL) -> String {
+            folder.appendingPathComponent(MountNaming.name(image: image, displayName: name)).path
+        }
+        let restoredPath = expectedMount("a", name: "a", in: custom)
+        precondition(model.device("a")?.mountpoint == restoredPath)
+
+        model.mountImage("b")
+        while model.busy != nil { try await Task.sleep(for: .milliseconds(10)) }
+        precondition(model.device("b")?.mountpoint == expectedMount("b", name: "b", in: custom))
+        reopenedBackend.availableSpace = ImageCreationSpace(availableBytes: 10 * ImageCreationSpace.gib, isSystemVolume: false)
+        model.submit(.create, name: "New Image", size: 1, source: nil, manifest: "")
+        while model.busy != nil { try await Task.sleep(for: .milliseconds(10)) }
+        precondition(model.failure == nil)
+        let created = model.selected!
+        precondition(model.device(created)?.mountpoint == expectedMount(created, name: "New Image", in: custom))
+        model.quickFork(image: "a")
+        while model.busy != nil { try await Task.sleep(for: .milliseconds(10)) }
+        precondition(model.failure == nil)
+        let fork = model.selected!
+        precondition(model.device(fork)?.mountpoint == expectedMount(fork, name: model.name(fork), in: custom))
+
+        model.setMountFolder(nil)
+        let reset = LibraryModel(backend: StartupBackend(home: home))
+        try reset.loadNotes()
+        precondition(reset.notes.mountFolderPath == nil && reset.effectiveMountFolderPath == backend.defaultMountFolder.path)
+        precondition(model.device("a")?.mountpoint == restoredPath)
+        model.detach("a")
+        while model.busy != nil { try await Task.sleep(for: .milliseconds(10)) }
+        model.mountImage("a")
+        while model.busy != nil { try await Task.sleep(for: .milliseconds(10)) }
+        precondition(model.device("a")?.mountpoint == expectedMount("a", name: "a", in: backend.defaultMountFolder))
+
+        model.setMountFolder(custom.path)
+        try FileManager.default.removeItem(at: custom)
+        reopenedBackend.calls = []
+        model.mountImage("broken")
+        while model.busy != nil { try await Task.sleep(for: .milliseconds(10)) }
+        precondition(model.failure?.contains(custom.path) == true)
+        precondition(!reopenedBackend.calls.contains { $0.starts(with: ["device", "create"]) || $0.starts(with: ["device", "mount"]) })
+        precondition(!FileManager.default.fileExists(atPath: custom.path))
+        model.submit(.create, name: "Unavailable Folder", size: 1, source: nil, manifest: "")
+        while model.busy != nil { try await Task.sleep(for: .milliseconds(10)) }
+        precondition(model.failure?.contains(custom.path) == true)
+        precondition(!reopenedBackend.calls.contains { $0.starts(with: ["image", "create"]) || $0.starts(with: ["device", "create"]) })
+
+        let readOnly = root.appendingPathComponent("read-only")
+        try FileManager.default.createDirectory(at: readOnly, withIntermediateDirectories: false,
+                                               attributes: [.posixPermissions: 0o500])
+        if !FileManager.default.isWritableFile(atPath: readOnly.path) {
+            model.setMountFolder(readOnly.path)
+            precondition(model.failure?.contains(readOnly.path) == true && model.notes.mountFolderPath == custom.path)
+        }
+
+        let inside = backend.store.appendingPathComponent("nested")
+        let link = root.appendingPathComponent("store alias")
+        try FileManager.default.createDirectory(at: inside, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: backend.store)
+        for invalid in [backend.store, inside, link.appendingPathComponent("nested")] {
+            do {
+                try await reopenedBackend.mount("broken", deviceID: 100, mountFolderPath: invalid.path)
+                fatalError("store folder must be rejected")
+            } catch {
+                precondition(error.localizedDescription == L10n.tr("The mount folder at %@ is inside the image store. Choose another folder or use the default in Settings.", invalid.path))
+            }
+        }
+        precondition(!reopenedBackend.calls.contains { $0.starts(with: ["device", "create"]) })
+        print("PASS: mount folder preferences, restart, reset, restore, manual mount, creation, fork, and invalid folders")
+    }
     @MainActor static func main() async throws {
+        try await mountFolderPreferences()
         try await startupNavigation()
         try libraryOrdering()
         try await inspectorActions()

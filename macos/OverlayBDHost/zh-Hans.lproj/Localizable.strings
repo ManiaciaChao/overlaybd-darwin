@@ -34,6 +34,7 @@
 "Check Again" = "重新检查";
 "Checking" = "检查中";
 "Checking available space…" = "正在检查可用空间…";
+"Choose Folder" = "选择目录";
 "Choose Folder…" = "选择目录…";
 "Choose a parent folder for the entire store. An OverlayBD Store subfolder will be created with copies of all images and snapshots. The original store will be kept as a backup. Unmount all images first." = "选择存放整个存储库的父目录。将创建 OverlayBD Store 子目录并复制所有镜像和快照；原位置保留备份。请先卸载所有镜像。";
 "Choose an export folder containing image.json and its referenced layer files." = "选择含 image.json 和引用层文件的导出目录。";
@@ -149,10 +150,12 @@
 "More" = "更多";
 "More objects available in All Relationships: %@." = "另有 %@ 个对象，可在全部关系中查看。";
 "Mount" = "挂载";
+"Mount Folder" = "挂载目录";
 "Mount Visibility" = "挂载显示";
 "Mount location: %@" = "挂载位置：%@";
 "Mounted" = "已挂载";
 "Mounted images are restored when you open OverlayBD by default. Select this option to also launch OverlayBD at login. Manually unmounted images stay unmounted." = "默认在打开 OverlayBD 时恢复上次挂载的镜像。选中此项后，还会在登录时启动 OverlayBD。手动卸载的镜像不会恢复挂载。";
+"Mounted images keep their current locations until you unmount and mount them again." = "已挂载的镜像会保留当前路径，直到卸载并重新挂载。";
 "Mounting image…" = "挂载镜像…";
 "Mounting the derived image…" = "正在挂载派生镜像…";
 "Moving store…" = "迁移存储库…";
@@ -258,6 +261,8 @@
 "The image is mounted, but its mount location could not be verified. The volume name has not been changed." = "镜像已挂载，但无法核验挂载位置，已停止修改卷名。";
 "The image is mounted, but its volume name could not be updated: %@" = "镜像已挂载，但更新卷名失败：%@";
 "The image still has a connected device. Safely unmount it before changing compression." = "镜像仍有设备连接，请先安全卸载再修改压缩设置。";
+"The mount folder at %@ is inside the image store. Choose another folder or use the default in Settings." = "挂载目录 %@ 位于镜像存储目录内。请在设置中选择其他目录或使用默认目录。";
+"The mount folder at %@ is unavailable or not writable. Reconnect the disk, choose another folder, or use the default in Settings." = "挂载目录 %@ 不可用或不可写。请重新连接磁盘，或在设置中选择其他目录或使用默认目录。";
 "The original store is still in use by another process." = "原存储库仍被其他进程使用。";
 "The store contains links or special files that cannot be copied." = "存储库中含有无法迁移的链接或特殊文件。";
 "The store is too large to copy." = "存储库大小超出可支持范围。";
@@ -294,6 +299,7 @@
 "Unpin" = "取消置顶";
 "Updating compression settings…" = "更新压缩设置…";
 "Usage is sampled from allocated host blocks, including referenced shared layers. It does not indicate reclaimable space or include all metadata and caches." = "占用按宿主已分配块采样，包含引用的共享层；不代表可释放空间，也不包含所有元数据和缓存。";
+"Use Default" = "使用默认目录";
 "Use data you can recreate. Online snapshots do not guarantee application consistency. The app safely unmounts devices before quitting; if a volume is busy, the app and background service remain running." = "请使用可重新获取的数据。在线快照不保证任意应用的一致性。退出 App 时会先安全卸载设备；卷被占用时会保留 App 和后台服务。";
 "Uses APFS and allocates space as needed. Before creation, free space must cover the selected capacity; this check does not reserve or preallocate space. Images and snapshots share the store above. Only the newly created virtual disk is formatted, after verifying its ownership." = "使用 APFS 格式，按需占用空间。创建前要求可用空间足以容纳所选容量；检查不会锁定或预分配空间。镜像和快照统一存放在上述存储库。创建时只格式化本次新建且经过归属核验的虚拟磁盘。";
 "Using obd" = "使用 obd";

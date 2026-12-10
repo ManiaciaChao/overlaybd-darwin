@@ -32,12 +32,13 @@ struct LibraryNotes: Codable {
     var images: [String: ImageNote] = [:]
     var snapshots: [String: SnapshotNote] = [:]
     var nobrowse = false
+    var mountFolderPath: String?
     var restoreMounts = true
     var startupChoiceCompleted = false
     var mountedImages: Set<String> = []
 
     init() {}
-    private enum CodingKeys: String, CodingKey { case images, snapshots, restoreMounts, mountedImages, nobrowse, startupChoiceCompleted, pinnedImages, lastOpened, imageSort }
+    private enum CodingKeys: String, CodingKey { case images, snapshots, restoreMounts, mountedImages, nobrowse, mountFolderPath, startupChoiceCompleted, pinnedImages, lastOpened, imageSort }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         pinnedImages = try c.decodeIfPresent(Set<String>.self, forKey: .pinnedImages) ?? []
@@ -46,6 +47,7 @@ struct LibraryNotes: Codable {
         images = try c.decodeIfPresent([String: ImageNote].self, forKey: .images) ?? [:]
         snapshots = try c.decodeIfPresent([String: SnapshotNote].self, forKey: .snapshots) ?? [:]
         nobrowse = try c.decodeIfPresent(Bool.self, forKey: .nobrowse) ?? false
+        mountFolderPath = try c.decodeIfPresent(String.self, forKey: .mountFolderPath)
         restoreMounts = try c.decodeIfPresent(Bool.self, forKey: .restoreMounts) ?? false
         // Existing libraries retain their previous defaults and skip the new
         // first-run choice. Fresh libraries use the property defaults above.
@@ -394,6 +396,31 @@ final class LibraryModel: ObservableObject {
         cliShimInstalled = backend.cliShim.isInstalled
     }
     func openLoginSettings() { SMAppService.openSystemSettingsLoginItems() }
+    var effectiveMountFolderPath: String { notes.mountFolderPath ?? backend.defaultMountFolder.path }
+    func chooseMountFolder() {
+        guard startupSettingsReady else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = true
+        panel.directoryURL = URL(fileURLWithPath: effectiveMountFolderPath, isDirectory: true)
+        panel.prompt = L10n.tr("Choose Folder")
+        guard panel.runModal() == .OK, let folder = panel.url else { return }
+        setMountFolder(folder.path)
+    }
+    func setMountFolder(_ path: String?) {
+        guard startupSettingsReady else { return }
+        let previous = notes.mountFolderPath
+        do {
+            if let path { try backend.validateMountFolder(path) }
+            notes.mountFolderPath = path
+            try saveNotes()
+        } catch {
+            notes.mountFolderPath = previous
+            failure = error.localizedDescription
+        }
+    }
     func setNobrowse(_ enabled: Bool) {
         guard startupSettingsReady else { return }
         let previous = notes
@@ -460,7 +487,8 @@ final class LibraryModel: ObservableObject {
                     if existing.mountpoint != nil { continue }
                 }
                 let devID = try matches.first?.dev_id ?? nextDeviceID()
-                try await backend.mount(id, deviceID: devID, displayName: name(id), nobrowse: notes.nobrowse)
+                try await backend.mount(id, deviceID: devID, displayName: name(id), nobrowse: notes.nobrowse,
+                                        mountFolderPath: notes.mountFolderPath)
             } catch { errors.append(L10n.tr("%@: %@", name(id), error.localizedDescription)) }
         }
         await refresh()
@@ -499,19 +527,22 @@ final class LibraryModel: ObservableObject {
                 // Recheck immediately before any image/device creation. UI checks
                 // can become stale while the editor is open.
                 try backend.creationSpace().validate(sizeGiB: size)
+                if let path = notes.mountFolderPath { try backend.validateMountFolder(path) }
                 let devID = try nextDeviceID()
                 _ = try await backend.cli(["image", "create", id, "--size", "\(size)G"] + compression.creationArguments)
                 notes.images[id] = ImageNote(name: label, origin: "local", created: Date(), initializationIncomplete: true)
                 try saveNotes()
                 selected = id; page = .images
                 busy = L10n.tr("Connecting the new image and verifying disk ownership…")
+                if let path = notes.mountFolderPath { try backend.validateMountFolder(path) }
                 _ = try await backend.cli(["device", "create", String(devID), "overlaybd", "--image", id])
                 busy = L10n.tr("Formatting the new image as APFS…")
                 try await backend.initializeNewImage(id, deviceID: devID)
                 notes.images[id]?.initializationIncomplete = false
                 try saveNotes()
                 busy = L10n.tr("Mounting image…")
-                try await backend.mount(id, deviceID: devID, displayName: self.name(id), nobrowse: notes.nobrowse)
+                try await backend.mount(id, deviceID: devID, displayName: self.name(id), nobrowse: notes.nobrowse,
+                                        mountFolderPath: notes.mountFolderPath)
                 try rememberMount(id, mounted: true)
             case .localImport:
                 guard let source else { throw CommandFailure(message: L10n.tr("Select the export folder containing image.json.")) }
@@ -576,7 +607,8 @@ final class LibraryModel: ObservableObject {
             busy = L10n.tr("Mounting the derived image…")
             // Reobserve device IDs after the fork, before allocating a new one.
             devices = try await backend.value([DeviceRecord].self, ["device", "status"])
-            try await backend.mount(id, deviceID: nextDeviceID(), displayName: branchLabel, nobrowse: notes.nobrowse)
+            try await backend.mount(id, deviceID: nextDeviceID(), displayName: branchLabel, nobrowse: notes.nobrowse,
+                                    mountFolderPath: notes.mountFolderPath)
             try rememberMount(id, mounted: true)
         }
     }
@@ -623,7 +655,8 @@ final class LibraryModel: ObservableObject {
         guard canOperate, images.contains(where: { $0.id == id }), notes.images[id]?.initializationIncomplete != true else { return }
         perform(L10n.tr("Mounting image…")) { [self] in
             let devID = try device(id)?.dev_id ?? nextDeviceID()
-            try await backend.mount(id, deviceID: devID, displayName: name(id), nobrowse: notes.nobrowse)
+            try await backend.mount(id, deviceID: devID, displayName: name(id), nobrowse: notes.nobrowse,
+                                    mountFolderPath: notes.mountFolderPath)
             try rememberMount(id, mounted: true)
         }
     }

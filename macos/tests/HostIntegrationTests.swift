@@ -85,6 +85,39 @@ struct HostIntegrationTests {
             guard try Data(contentsOf: file) == Data("base contents\n".utf8) else { fatalError("same-name mount isolation failed") }
             _ = try await backend.cli(["device", "delete", "1"])
             _ = try await backend.cli(["device", "delete", "3"])
+            if let externalPath = ProcessInfo.processInfo.environment["OBD_TEST_MOUNT_FOLDER"] {
+                try backend.validateMountFolder(externalPath)
+                let root = URL(fileURLWithPath: externalPath, isDirectory: true)
+                    .appendingPathComponent("OverlayBD Test " + UUID().uuidString, isDirectory: true)
+                let first = root.appendingPathComponent("First", isDirectory: true)
+                let second = root.appendingPathComponent("Second", isDirectory: true)
+                try FileManager.default.createDirectory(at: first, withIntermediateDirectories: true)
+                try FileManager.default.createDirectory(at: second, withIntermediateDirectories: false)
+                let label = "Test / 测试"
+                let directory = MountNaming.name(image: "base", displayName: label)
+                let library = LibraryModel(backend: backend)
+                try library.loadNotes()
+                library.serviceReady = true
+                library.setMountFolder(first.path)
+                precondition(library.notes.mountFolderPath == first.path)
+                try await backend.mount("base", deviceID: 1, displayName: label, mountFolderPath: library.notes.mountFolderPath)
+                library.setMountFolder(second.path)
+                precondition(library.notes.mountFolderPath == second.path)
+                let firstFile = first.appendingPathComponent(directory).appendingPathComponent("gui-test.txt")
+                let secondFile = second.appendingPathComponent(directory).appendingPathComponent("gui-test.txt")
+                guard try Data(contentsOf: firstFile) == Data("base contents\n".utf8),
+                      !FileManager.default.fileExists(atPath: secondFile.path) else {
+                    throw CommandFailure(message: "Changing folders must preserve the existing mount")
+                }
+                _ = try await backend.cli(["device", "delete", "1"])
+                try await backend.mount("base", deviceID: 1, displayName: label, mountFolderPath: library.notes.mountFolderPath)
+                guard try Data(contentsOf: secondFile) == Data("base contents\n".utf8),
+                      !FileManager.default.fileExists(atPath: firstFile.path) else {
+                    throw CommandFailure(message: "Remount must use the new folder")
+                }
+                _ = try await backend.cli(["device", "delete", "1"])
+                print("PASS: custom volume folder and changed folder on remount (test folders: \(root.path))")
+            }
             let usage = try await backend.value(SpaceUsage.self, ["image", "usage", "base"])
             precondition(usage.allocated > 0)
             try await backend.stopWhenDetached()

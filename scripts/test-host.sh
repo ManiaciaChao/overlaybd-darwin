@@ -49,8 +49,11 @@ fi
 if [[ "${OBD_TEST_MOUNTS:-0}" == 1 ]]; then
     # Requires a signed exported App and an already enabled compatible extension.
     # No system permission changes, forced detach, or deletion of test stores.
+    # Set OBD_TEST_MOUNT_FOLDER to an existing writable folder on an external volume
+    # that honors file ownership to exercise custom mount paths and remounting.
     xcrun swiftc -target arm64-apple-macos26.0 -module-cache-path macos/build/module-cache \
-        -parse-as-library macos/OverlayBDHost/Localization.swift macos/OverlayBDHost/Backend.swift macos/tests/HostIntegrationTests.swift \
+        -parse-as-library macos/OverlayBDHost/Localization.swift macos/OverlayBDHost/Backend.swift \
+        macos/OverlayBDHost/LayerGraph.swift macos/OverlayBDHost/LibraryModel.swift macos/tests/HostIntegrationTests.swift \
         -o macos/build/host-integration-tests
     macos/build/host-integration-tests
 fi
