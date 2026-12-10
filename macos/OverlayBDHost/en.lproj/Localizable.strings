@@ -34,6 +34,7 @@
 "Check Again" = "Check Again";
 "Checking" = "Checking";
 "Checking available space…" = "Checking available space…";
+"Choose Folder" = "Choose Folder";
 "Choose Folder…" = "Choose Folder…";
 "Choose a parent folder for the entire store. An OverlayBD Store subfolder will be created with copies of all images and snapshots. The original store will be kept as a backup. Unmount all images first." = "Choose a parent folder for the entire store. An OverlayBD Store subfolder will be created with copies of all images and snapshots. The original store will be kept as a backup. Unmount all images first.";
 "Choose an export folder containing image.json and its referenced layer files." = "Choose an export folder containing image.json and its referenced layer files.";
@@ -149,10 +150,12 @@
 "More" = "More";
 "More objects available in All Relationships: %@." = "More objects available in All Relationships: %@.";
 "Mount" = "Mount";
+"Mount Folder" = "Mount Folder";
 "Mount Visibility" = "Mount Visibility";
 "Mount location: %@" = "Mount location: %@";
 "Mounted" = "Mounted";
 "Mounted images are restored when you open OverlayBD by default. Select this option to also launch OverlayBD at login. Manually unmounted images stay unmounted." = "Mounted images are restored when you open OverlayBD by default. Select this option to also launch OverlayBD at login. Manually unmounted images stay unmounted.";
+"Mounted images keep their current locations until you unmount and mount them again." = "Mounted images keep their current locations until you unmount and mount them again.";
 "Mounting image…" = "Mounting image…";
 "Mounting the derived image…" = "Mounting the derived image…";
 "Moving store…" = "Moving store…";
@@ -258,6 +261,8 @@
 "The image is mounted, but its mount location could not be verified. The volume name has not been changed." = "The image is mounted, but its mount location could not be verified. The volume name has not been changed.";
 "The image is mounted, but its volume name could not be updated: %@" = "The image is mounted, but its volume name could not be updated: %@";
 "The image still has a connected device. Safely unmount it before changing compression." = "The image still has a connected device. Safely unmount it before changing compression.";
+"The mount folder at %@ is inside the image store. Choose another folder or use the default in Settings." = "The mount folder at %@ is inside the image store. Choose another folder or use the default in Settings.";
+"The mount folder at %@ is unavailable or not writable. Reconnect the disk, choose another folder, or use the default in Settings." = "The mount folder at %@ is unavailable or not writable. Reconnect the disk, choose another folder, or use the default in Settings.";
 "The original store is still in use by another process." = "The original store is still in use by another process.";
 "The store contains links or special files that cannot be copied." = "The store contains links or special files that cannot be copied.";
 "The store is too large to copy." = "The store is too large to copy.";
@@ -294,6 +299,7 @@
 "Unpin" = "Unpin";
 "Updating compression settings…" = "Updating compression settings…";
 "Usage is sampled from allocated host blocks, including referenced shared layers. It does not indicate reclaimable space or include all metadata and caches." = "Usage is sampled from allocated host blocks, including referenced shared layers. It does not indicate reclaimable space or include all metadata and caches.";
+"Use Default" = "Use Default";
 "Use data you can recreate. Online snapshots do not guarantee application consistency. The app safely unmounts devices before quitting; if a volume is busy, the app and background service remain running." = "Use data you can recreate. Online snapshots do not guarantee application consistency. The app safely unmounts devices before quitting; if a volume is busy, the app and background service remain running.";
 "Uses APFS and allocates space as needed. Before creation, free space must cover the selected capacity; this check does not reserve or preallocate space. Images and snapshots share the store above. Only the newly created virtual disk is formatted, after verifying its ownership." = "Uses APFS and allocates space as needed. Before creation, free space must cover the selected capacity; this check does not reserve or preallocate space. Images and snapshots share the store above. Only the newly created virtual disk is formatted, after verifying its ownership.";
 "Using obd" = "Using obd";

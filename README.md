@@ -77,6 +77,18 @@ Settings also provide hiding mounted volumes in Finder, which is off by default.
 Visibility changes apply on the next mount; hidden volumes remain accessible
 through their mount folders.
 
+In **Settings & Diagnostics → Mount Folder**, choose where the app mounts
+images. Each new mount goes into its own image-named subfolder of the selected
+folder. The setting applies to manual
+mounts, startup restores, newly created images, and forks that mount
+automatically. Existing mounts keep their paths until you unmount and mount
+them again. **Use Default** restores
+`~/Library/Application Support/OverlayBD/Volumes`. The image store keeps its
+own location. If the selected folder is unavailable, reconnect the disk, choose
+another writable folder, or use the default. If macOS rejects a mount on an
+external volume with a permissions error, check that the volume honors file
+ownership.
+
 Quitting safely unmounts volumes first. If a volume is busy or its state is
 uncertain, the app, background service, and data are retained without a forced
 unmount.

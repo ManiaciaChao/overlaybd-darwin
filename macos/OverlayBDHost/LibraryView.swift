@@ -542,6 +542,15 @@ struct LibraryView: View {
                 settingsHeader(L10n.tr("Mount Visibility"), help: L10n.tr("New and restored mounts will not appear as separate volumes in Finder. They remain accessible through their mount folders. Safely unmount and remount existing images to apply this setting."))
             }
             Section {
+                LabeledContent(L10n.tr("Location")) { Text(model.effectiveMountFolderPath).textSelection(.enabled) }
+                Button(L10n.tr("Choose Folder…")) { model.chooseMountFolder() }
+                    .disabled(!model.startupSettingsReady)
+                Button(L10n.tr("Use Default")) { model.setMountFolder(nil) }
+                    .disabled(!model.startupSettingsReady || model.notes.mountFolderPath == nil)
+            } header: {
+                settingsHeader(L10n.tr("Mount Folder"), help: L10n.tr("Mounted images keep their current locations until you unmount and mount them again."))
+            }
+            Section {
                 LabeledContent(L10n.tr("Location")) { Text(model.backend.store.path).textSelection(.enabled) }
                 Button(L10n.tr("Show in Finder")) { NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: model.backend.store.path) }
                 Button(L10n.tr("Change Store Location…")) { model.chooseStorageLocation() }

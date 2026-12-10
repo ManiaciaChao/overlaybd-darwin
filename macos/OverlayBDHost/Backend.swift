@@ -345,6 +345,7 @@ class Backend {
     let ipc: URL
     var socket: URL { ipc.appendingPathComponent("control.sock") }
     var store: URL { configuredStore ?? home.appendingPathComponent("store", isDirectory: true) }
+    var defaultMountFolder: URL { home.appendingPathComponent("Volumes", isDirectory: true) }
     private var configuredStore: URL?
     private var storageConfigurationError: String?
     private var storageConfiguration: URL { home.appendingPathComponent("storage-location.json") }
@@ -485,15 +486,44 @@ class Backend {
         let diskInfo = try await systemPlist("/usr/sbin/diskutil", ["info", "-plist", device])
         try DiskOwnership.validate(record: record, device: device, attachments: info, diskInfo: diskInfo)
     }
-    func mount(_ image: String, deviceID: UInt32, displayName: String? = nil, nobrowse: Bool = false) async throws {
-        _ = try await cli(["device", "create", String(deviceID), "overlaybd", "--image", image])
-        // Keep mounts outside the store, as required by the controller.
+    func validateMountFolder(_ path: String) throws {
+        var folderInfo = stat()
+        guard path.hasPrefix("/"), stat(path, &folderInfo) == 0,
+              folderInfo.st_mode & S_IFMT == S_IFDIR, access(path, W_OK | X_OK) == 0,
+              let resolved = realpath(path, nil) else {
+            throw CommandFailure(message: L10n.tr("The mount folder at %@ is unavailable or not writable. Reconnect the disk, choose another folder, or use the default in Settings.", path))
+        }
+        defer { free(resolved) }
+
+        // Compare directory identities along the resolved path so alternate
+        // spellings on case-insensitive volumes cannot bypass the store check.
+        var storeInfo = stat()
+        guard stat(store.path, &storeInfo) == 0 else { return }
+        var ancestor = URL(fileURLWithPath: String(cString: resolved), isDirectory: true)
+        while true {
+            var info = stat()
+            if stat(ancestor.path, &info) == 0, info.st_dev == storeInfo.st_dev, info.st_ino == storeInfo.st_ino {
+                throw CommandFailure(message: L10n.tr("The mount folder at %@ is inside the image store. Choose another folder or use the default in Settings.", path))
+            }
+            if ancestor.path == "/" { break }
+            ancestor.deleteLastPathComponent()
+        }
+    }
+    func mount(_ image: String, deviceID: UInt32, displayName: String? = nil, nobrowse: Bool = false,
+               mountFolderPath: String? = nil) async throws {
+        let folder: URL
+        if let mountFolderPath {
+            try validateMountFolder(mountFolderPath)
+            folder = URL(fileURLWithPath: mountFolderPath, isDirectory: true)
+        } else {
+            folder = defaultMountFolder
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true,
+                                                   attributes: [.posixPermissions: 0o700])
+        }
         let label = displayName.map { MountNaming.component($0) }
         let directory = displayName.map { MountNaming.name(image: image, displayName: $0) } ?? image
-        let point = home.appendingPathComponent("Volumes", isDirectory: true)
-            .appendingPathComponent(directory, isDirectory: true)
-        try FileManager.default.createDirectory(at: point.deletingLastPathComponent(), withIntermediateDirectories: true,
-                                               attributes: [.posixPermissions: 0o700])
+        let point = folder.appendingPathComponent(directory, isDirectory: true)
+        _ = try await cli(["device", "create", String(deviceID), "overlaybd", "--image", image])
         var args = ["device", "mount", String(deviceID), "--mountpoint", point.path]
         if nobrowse { args.append("--nobrowse") }
         let mounted = try await value(DeviceVolume.self, args)
