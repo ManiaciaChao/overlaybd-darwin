@@ -78,8 +78,8 @@ Visibility changes apply on the next mount; hidden volumes remain accessible
 through their mount folders.
 
 In **Settings & Diagnostics → Mount Folder**, choose where the app mounts
-images. For example, choosing `/Volumes/dev/overlaybd/my-prefix` puts each new
-mount in its own image-named subfolder there. The setting applies to manual
+images. Each new mount goes into its own image-named subfolder of the selected
+folder. The setting applies to manual
 mounts, startup restores, newly created images, and forks that mount
 automatically. Existing mounts keep their paths until you unmount and mount
 them again. **Use Default** restores
