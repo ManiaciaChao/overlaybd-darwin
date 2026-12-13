@@ -202,6 +202,7 @@ struct State {
     closing: bool,
     active: BTreeSet<u64>,
     next_io: u64,
+    unmapping: Option<u64>,
 }
 struct ActiveIo<'a> {
     engine: &'a Engine,
@@ -223,6 +224,9 @@ impl Drop for ActiveIo<'_> {
     fn drop(&mut self) {
         let mut state = self.engine.state.lock().unwrap();
         state.active.remove(&self.sequence);
+        if state.unmapping == Some(self.sequence) {
+            state.unmapping = None;
+        }
         self.engine.ready.notify_all();
     }
 }
@@ -253,6 +257,7 @@ impl Engine {
                 closing: false,
                 active: BTreeSet::new(),
                 next_io: 0,
+                unmapping: None,
             }),
             ready: Condvar::new(),
             attachment: None,
@@ -273,11 +278,23 @@ impl Engine {
         Ok(s)
     }
     fn begin_io(&self)->Result<ActiveIo<'_>> {
+        self.admit_io(false)
+    }
+    // Block later I/O only on this image. The lease also pins the generation
+    // across the entire discard, including its wait for earlier submissions.
+    fn admit_io(&self, unmap: bool) -> Result<ActiveIo<'_>> {
         let mut s = self.state()?;
+        while s.unmapping.is_some() || s.frozen {
+            s = self.ready.wait(s).map_err(|_| anyhow::anyhow!("poisoned engine"))?;
+            ensure!(!s.closed && !s.closing, "closed engine");
+        }
         let image = s.image.as_ref().context("closed engine")?.clone();
         let sequence = s.next_io;
         s.next_io = sequence.checked_add(1).context("engine I/O sequence overflow")?;
         s.active.insert(sequence);
+        if unmap {
+            s.unmapping = Some(sequence);
+        }
         Ok(ActiveIo { engine: self, image, sequence })
     }
     pub fn read(&self,offset:u64,dst:&mut[u8])->Result<usize> {
@@ -381,6 +398,7 @@ impl Engine {
                 closing: false,
                 active: BTreeSet::new(),
                 next_io: 0,
+                unmapping: None,
             }),
             ready: Condvar::new(),
             attachment: Some(a),
@@ -620,7 +638,7 @@ pub unsafe extern "C" fn obd_write(
 pub extern "C" fn obd_unmap_blocks(id: u64, first: u64, count: u64) -> i32 {
     ffi(|| {
         let engine = handle(id)?;
-        let io = engine.begin_io()?;
+        let io = engine.admit_io(true)?;
         io.wait_preceding()?;
         runtime().block_on(io.image.unmap_blocks(first, count))
     })
@@ -687,6 +705,34 @@ mod tests {
         .unwrap();
         let e = Engine::local(dir, true).unwrap();
         (t, e)
+    }
+    #[test]
+    fn unmap_orders_both_sides_without_blocking_another_image() {
+        let (_t, e) = setup_codec("packed-lz4", 512);
+        let (_other, peer) = setup();
+        let earlier = e.begin_io().unwrap();
+        let id = 9018;
+        handles().lock().unwrap().insert(id, e.clone());
+        let discard = std::thread::spawn(move || obd_unmap_blocks(id, 0, 1));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while e.state.lock().unwrap().unmapping.is_none() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let later = e.clone();
+        let write = std::thread::spawn(move || later.write(0, &[23; 512]));
+        peer.write(0, &[44; 512]).unwrap();
+        assert!(!discard.is_finished());
+        drop(earlier);
+        assert_eq!(discard.join().unwrap(), 0);
+        write.join().unwrap().unwrap();
+        let mut data = [0; 512];
+        e.read(0, &mut data).unwrap();
+        assert_eq!(data, [23; 512]);
+        peer.read(0, &mut data).unwrap();
+        assert_eq!(data, [44; 512]);
+        assert_eq!(obd_close(id), 0);
+        peer.close().unwrap();
     }
     #[test]
     fn abi_unmap_is_sector_based_and_preserves_neighbours() {
