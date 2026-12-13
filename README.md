@@ -64,8 +64,9 @@ apply immediately; image and snapshot names stay unchanged.
 - Delete actions are available in image details, snapshot lists, and the graph
   inspector, with confirmation. Unmount an image before deleting it. Existing
   snapshots and branches are retained. Deleting a snapshot removes that restore
-  point while keeping layers referenced elsewhere; space is not reclaimed
-  immediately.
+  point while keeping layers referenced elsewhere. After committing a deletion,
+  the daemon tries to reclaim the detached image directory and newly unreferenced
+  layers. Other images can remain mounted. Offline GC handles leftovers.
 
 Previously mounted images are restored when the app opens by default for new
 users. During first-time setup, **Automatically restore disks after login** is

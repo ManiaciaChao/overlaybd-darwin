@@ -689,3 +689,96 @@ fn packed_compaction_preserves_policy_snapshots_and_reopen() {
         assert_eq!(read(&s, "old"), [1, 2, 3]);
     }
 }
+
+#[test]
+fn delete_reclaims_only_the_retired_branch_with_a_live_sibling() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("store");
+    let mut s = Store::open(&root).unwrap();
+    runtime().block_on(s.create("source", geo())).unwrap();
+    write(&s, "source", &[1, 2, 3]);
+    runtime().block_on(s.snapshot("source", "base", false)).unwrap();
+    runtime().block_on(s.fork("base", "live")).unwrap();
+    let peer = Engine::local(&s.resource("live").unwrap(), true).unwrap();
+    let claim = s.claim("live", true, &uuid::Uuid::new_v4().to_string()).unwrap();
+    let retired = s.image("source").unwrap();
+    let path = s.directory(&retired);
+    let layer = root.join("layers").join(&retired.layers[0]);
+    let sentinel = root.join("images").join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir(&sentinel).unwrap();
+    write(&s, "source", &[9; 65536]);
+    peer.write(4096, &[42; 512]).unwrap();
+    assert!(s.gc().is_err());
+    assert!(s.delete_image("live").is_err());
+    s.delete_image("source").unwrap();
+    assert!(!path.exists());
+    assert!(sentinel.exists());
+    assert!(layer.exists());
+    s.delete_snapshot("base").unwrap();
+    assert!(layer.exists());
+    s.poll(&claim, None, false).unwrap();
+    let mut data = [0; 3];
+    peer.read(511, &mut data).unwrap();
+    assert_eq!(data, [1, 2, 3]);
+    peer.read(4096, &mut data).unwrap();
+    assert_eq!(data, [42; 3]);
+    peer.write(511, &[4, 5, 6]).unwrap();
+    peer.close().unwrap();
+    runtime().block_on(s.recover_lease(&claim.token)).unwrap();
+    drop(s);
+    let mut s = Store::open(&root).unwrap();
+    assert_eq!(read(&s, "live"), [4, 5, 6]);
+    s.delete_image("live").unwrap();
+    assert!(!layer.exists());
+    assert!(sentinel.exists());
+}
+
+#[test]
+fn target_lock_prevents_registry_delete_and_last_snapshot_releases_layer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("store");
+    let mut s = Store::open(&root).unwrap();
+    runtime().block_on(s.create("a", geo())).unwrap();
+    write(&s, "a", &[7, 8, 9]);
+    let snap = runtime().block_on(s.snapshot("a", "hold", false)).unwrap();
+    let layer = root.join("layers").join(&snap.layers[0]);
+    let lock = lock_resource(&s.resource("a").unwrap()).unwrap();
+    assert!(s.delete_image("a").is_err());
+    drop(lock);
+    assert_eq!(read(&s, "a"), [7, 8, 9]);
+    s.delete_image("a").unwrap();
+    assert!(layer.is_file());
+    s.delete_snapshot("hold").unwrap();
+    assert!(!layer.exists());
+}
+
+#[test]
+fn interrupted_delete_is_committed_and_gc_cannot_remove_reused_name() {
+    const KEY: &str = "OBD_DELETE_CRASH_FIXTURE";
+    if let Some(path) = std::env::var_os(KEY) {
+        let mut s = Store::open(std::path::Path::new(&path)).unwrap();
+        s.delete_image("retired").unwrap();
+        panic!("expected termination after commit");
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("store");
+    let mut s = Store::open(&root).unwrap();
+    runtime().block_on(s.create("retired", geo())).unwrap();
+    let old = s.resource("retired").unwrap();
+    drop(s);
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "interrupted_delete_is_committed_and_gc_cannot_remove_reused_name"])
+        .env(KEY, &root)
+        .env("OBD_TEST_CRASH_AT", "delete-image-committed")
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(86));
+    let mut s = Store::open(&root).unwrap();
+    assert!(s.image("retired").is_err());
+    assert!(old.is_dir());
+    runtime().block_on(s.create("retired", geo())).unwrap();
+    write(&s, "retired", &[9, 8, 7]);
+    s.gc().unwrap();
+    assert!(!old.exists());
+    assert_eq!(read(&s, "retired"), [9, 8, 7]);
+}
