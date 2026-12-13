@@ -651,6 +651,9 @@ pub extern "C" fn obd_close(id: u64) -> i32 {
 mod tests {
     use super::*;
     fn setup() -> (tempfile::TempDir, Arc<Engine>) {
+        setup_codec("none", 512)
+    }
+    fn setup_codec(codec: &str, sector: u32) -> (tempfile::TempDir, Arc<Engine>) {
         let t = tempfile::tempdir().unwrap();
         let dir = t.path();
         for name in ["uppers", "layers", "operations"] {
@@ -659,12 +662,13 @@ mod tests {
         let upper = uuid::Uuid::new_v4().to_string();
         let geometry = Geometry {
             virtual_size: 1024 * 1024,
-            logical_block_size: 512,
+            logical_block_size: sector,
         };
         runtime()
-            .block_on(BlockImage::create_upper(
+            .block_on(BlockImage::create_upper_compressed(
                 &dir.join("uppers").join(&upper),
                 geometry,
+                codec,
             ))
             .unwrap();
         atomic_json(
@@ -683,6 +687,34 @@ mod tests {
         .unwrap();
         let e = Engine::local(dir, true).unwrap();
         (t, e)
+    }
+    #[test]
+    fn abi_unmap_is_sector_based_and_preserves_neighbours() {
+        let id = 9017;
+        for sector in [512, 4096] {
+            let (t, e) = setup_codec("packed-lz4", sector);
+            handles().lock().unwrap().insert(id, e.clone());
+            let n = sector as usize;
+            let mut expected = vec![91; n * 3];
+            e.write(0, &expected).unwrap();
+            assert_eq!(obd_unmap_blocks(id, 1, u64::MAX), libc::EINVAL);
+            assert_eq!(obd_unmap_blocks(id, 1, 1), 0);
+            assert_eq!(obd_flush(id), 0);
+            assert_eq!(obd_close(id), 0);
+            assert_ne!(obd_unmap_blocks(id, 0, 1), 0);
+            let ro = Engine::local(t.path(), false).unwrap();
+            handles().lock().unwrap().insert(id, ro.clone());
+            assert_eq!(obd_unmap_blocks(id, 0, 1), libc::EROFS);
+            expected[n..2 * n].fill(0);
+            let mut actual = vec![0; expected.len()];
+            assert_eq!(ro.read(0, &mut actual).unwrap(), actual.len());
+            assert_eq!(actual, expected);
+            assert_eq!(obd_close(id), 0);
+        }
+        let (_t, legacy) = setup();
+        handles().lock().unwrap().insert(id, legacy);
+        assert_eq!(obd_unmap_blocks(id, 0, 1), libc::ENOTSUP);
+        assert_eq!(obd_close(id), 0);
     }
     #[test]
     fn optional_trace_preserves_io_results_and_writes_only_at_close() -> Result<()> {

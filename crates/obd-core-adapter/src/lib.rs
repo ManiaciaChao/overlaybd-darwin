@@ -480,8 +480,12 @@ impl BlockImage {
     /// serialize overlapping requests until completion. A backend error can
     /// leave a prefix discarded, but an invalid range never modifies data.
     pub async fn unmap_blocks(&self, first: u64, count: u64) -> Result<()> {
-        ensure!(self.writable, "read-only image");
-        let packed = self.packed.as_ref().context("UNMAP requires packed upper")?;
+        if !self.writable {
+            return Err(std::io::Error::from_raw_os_error(libc::EROFS).into());
+        }
+        let packed = self.packed.as_ref().ok_or_else(|| {
+            std::io::Error::from_raw_os_error(libc::ENOTSUP)
+        }).context("UNMAP requires packed upper")?;
         let sector = u64::from(self.geometry.logical_block_size);
         let capacity = self.geometry.virtual_size / sector;
         ensure!(first <= capacity && count <= capacity - first, "UNMAP beyond capacity");
