@@ -1462,6 +1462,47 @@ impl Store {
         }
         Ok(())
     }
+    // Restrict online cleanup to objects released by this transaction. Never
+    // enumerate orphan directories or acquire another live image's lock.
+    fn retiring_layers(next: &mut State, candidates: &[String]) -> Vec<String> {
+        let mut retired = BTreeSet::new();
+        for layer in candidates {
+            if next.images.values().any(|i| i.layers.contains(layer))
+                || next.snapshots.values().any(|s| s.layers.contains(layer))
+                || next.pending_restacks.values().any(|p| {
+                    p.image.layers.contains(layer) || p.snapshot.layers.contains(layer)
+                })
+            {
+                continue;
+            }
+            next.remote_layers.remove(layer);
+            retired.insert(layer.clone());
+        }
+        retired.into_iter().collect()
+    }
+
+    // The registry commit has succeeded. Cleanup failure must not turn a
+    // successful delete into a retry against a potentially re-used name.
+    fn reclaim_retired(&self, dir: Option<&Path>, layers: &[String]) -> Result<()> {
+        if let Some(path) = dir {
+            fs::remove_dir_all(path)?;
+            sync_directory(&self.root.join("images"))?;
+        }
+        if !layers.is_empty() {
+            let root = self.root.join("layers");
+            for id in layers {
+                validate_object(id)?;
+                match fs::remove_file(root.join(id)) {
+                    Ok(()) => (),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            sync_directory(&root)?;
+        }
+        Ok(())
+    }
+
     pub fn delete_image(&mut self, id: &str) -> Result<()> {
         ensure!(
             !self
@@ -1473,9 +1514,30 @@ impl Store {
         );
         self.detached(id)?;
         let mut next = self.state.clone();
-        ensure!(next.images.remove(id).is_some(), "image not found");
+        let image = next.images.remove(id).context("image not found")?;
+        ensure!(
+            !next.images.values().any(|i| i.storage_id == image.storage_id)
+                && !next.pending_restacks.values().any(|p| p.image.storage_id == image.storage_id),
+            "image storage is still referenced"
+        );
+        validate_object(&image.storage_id)?;
+        let dir = self.directory(&image);
+        ensure!(fs::symlink_metadata(&dir)?.is_dir(), "invalid image directory");
+        let _lock = lock_resource(&dir)?;
+        let resource: Resource = read_json(&dir.join("resource.json"))?;
+        ensure!(
+            resource.image == image.id && resource.generation == image.generation
+                && resource.upper == image.upper && resource.layers == image.layers,
+            "image resource does not match registry"
+        );
         next.fork_jobs.remove(id);
-        self.publish(next, "delete-image")
+        let retired = Self::retiring_layers(&mut next, &image.layers);
+        self.publish(next, "delete-image")?;
+        failpoint("delete-image-committed");
+        if let Err(e) = self.reclaim_retired(Some(&dir), &retired) {
+            eprintln!("image deleted; residual storage deferred to offline GC: {e}");
+        }
+        Ok(())
     }
     pub fn delete_snapshot(&mut self, id: &str) -> Result<()> {
         ensure!(
@@ -1487,8 +1549,13 @@ impl Store {
             "snapshot is reserved by an incomplete fork"
         );
         let mut next = self.state.clone();
-        ensure!(next.snapshots.remove(id).is_some(), "snapshot not found");
-        self.publish(next, "delete-snapshot")
+        let snapshot = next.snapshots.remove(id).context("snapshot not found")?;
+        let retired = Self::retiring_layers(&mut next, &snapshot.layers);
+        self.publish(next, "delete-snapshot")?;
+        if let Err(e) = self.reclaim_retired(None, &retired) {
+            eprintln!("snapshot deleted; residual storage deferred to offline GC: {e}");
+        }
+        Ok(())
     }
     pub async fn recover_lease(&mut self, token: &str) -> Result<()> {
         let lease = self

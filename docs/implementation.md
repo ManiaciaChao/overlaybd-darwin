@@ -38,8 +38,20 @@ ordinary listings and diagnostic summaries.
 
 Only immutable lower layers are shared. Each writable image has an independent
 upper layer. Explicit zero writes mask lower-layer data and do not imply physical
-space reclamation. Deletion removes persistent references first; GC reclaims
-orphaned objects according to the remaining roots.
+space reclamation. Guest file deletion does not send TRIM through the DiskImages RAW
+bridge. It frees space inside the guest filesystem.
+
+Image deletion requires the target to be detached, unleased and free of pending
+restacks. The store holds the target resource lock across registry commit and
+directory removal. Only the retired storage UUID is removed. Image and snapshot
+deletion also consider the deleted object's layer IDs for unlinking, preserving
+references from other images, snapshots and pending restacks. No live sibling
+resource lock or store-wide scan is required. Remote objects are never deleted.
+
+The registry commit is the point of no return. A crash or cleanup error after
+commit may leave unreachable files for offline GC. Recreating the same image
+name allocates a new storage UUID. Physical bytes returned to the host depend
+on open descriptors, hard links, snapshots and clone sharing.
 
 An offline snapshot first makes the sealed layer durable, then prepares the next
 upper generation, and finally publishes snapshot and image references in one
