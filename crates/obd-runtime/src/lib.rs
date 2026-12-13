@@ -614,6 +614,17 @@ pub unsafe extern "C" fn obd_write(
         Ok(())
     })
 }
+/// For an ordered block backend only. FSKit raw-file writes do not
+/// identify freed sectors. Keep one I/O lease across all internal chunks.
+#[no_mangle]
+pub extern "C" fn obd_unmap_blocks(id: u64, first: u64, count: u64) -> i32 {
+    ffi(|| {
+        let engine = handle(id)?;
+        let io = engine.begin_io()?;
+        io.wait_preceding()?;
+        runtime().block_on(io.image.unmap_blocks(first, count))
+    })
+}
 /// Experimental explicit range discard. FSKit/DiskImages does not currently
 /// forward guest filesystem TRIM through the raw-file bridge.
 #[no_mangle]

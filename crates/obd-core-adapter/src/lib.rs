@@ -476,6 +476,24 @@ impl BlockImage {
     pub fn discard(&self, _offset: u64, _len: u64) -> Result<()> {
         bail!("ENOTSUP: discard is not validated")
     }
+    /// Accept only device-provided free logical sectors. The caller must
+    /// serialize overlapping requests until completion. A backend error can
+    /// leave a prefix discarded, but an invalid range never modifies data.
+    pub async fn unmap_blocks(&self, first: u64, count: u64) -> Result<()> {
+        ensure!(self.writable, "read-only image");
+        let packed = self.packed.as_ref().context("UNMAP requires packed upper")?;
+        let sector = u64::from(self.geometry.logical_block_size);
+        let capacity = self.geometry.virtual_size / sector;
+        ensure!(first <= capacity && count <= capacity - first, "UNMAP beyond capacity");
+        let mut offset = first * sector;
+        let end = offset + count * sector;
+        while offset < end {
+            let len = (end - offset).min(MAX_IO as u64);
+            packed.discard(offset, len).await?;
+            offset += len;
+        }
+        Ok(())
+    }
     /// Explicit discard for packed and experimental VDO uppers.
     /// The legacy synchronous API stays unsupported.
     pub async fn discard_vdo(&self, offset: u64, len: usize) -> Result<()> {
