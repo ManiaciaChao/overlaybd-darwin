@@ -737,8 +737,8 @@ mod tests {
     #[test]
     fn abi_unmap_is_sector_based_and_preserves_neighbours() {
         let id = 9017;
-        for sector in [512, 4096] {
-            let (t, e) = setup_codec("packed-lz4", sector);
+        for (codec, sector) in [("packed-lz4", 512), ("packed-lz4", 4096), ("none", 512), ("none", 4096)] {
+            let (t, e) = setup_codec(codec, sector);
             handles().lock().unwrap().insert(id, e.clone());
             let n = sector as usize;
             let mut expected = vec![91; n * 3];
@@ -757,10 +757,6 @@ mod tests {
             assert_eq!(actual, expected);
             assert_eq!(obd_close(id), 0);
         }
-        let (_t, legacy) = setup();
-        handles().lock().unwrap().insert(id, legacy);
-        assert_eq!(obd_unmap_blocks(id, 0, 1), libc::ENOTSUP);
-        assert_eq!(obd_close(id), 0);
     }
     #[test]
     fn optional_trace_preserves_io_results_and_writes_only_at_close() -> Result<()> {
