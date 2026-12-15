@@ -82,6 +82,7 @@ pub struct BlockImage {
     geometry: Geometry,
     inner: RwLock<BufferedImage>,
     packed: Option<Arc<ImageFile>>,
+    hybrid: bool,
     flush_profile: Mutex<FlushProfile>,
     // Always acquired after inner; invalidated BEFORE upstream restack.
     durability_files: Mutex<Option<DurabilityFiles>>,
@@ -324,6 +325,8 @@ impl BlockImage {
                 remote::RemoteLayer::from_config(layer)?.validate()?;
             }
         }
+        let hybrid = !is_packed && !matches!(config.upper.mode, Some(UpperMode::LogStructured))
+            && upper_compression(upper)? == "none";
         let service = remote::service(
             &upper.join("index-cache"),
             config.lowers.iter().any(|l| l.file.is_empty()),
@@ -339,6 +342,7 @@ impl BlockImage {
         Ok(Self {
             geometry,
             packed: is_packed.then(||inner.clone()),
+            hybrid,
             inner: RwLock::new(BufferedImage::new(
                 inner,
                 if !is_packed && upper_compression(upper)? != "none" {
@@ -452,6 +456,16 @@ impl BlockImage {
         let mut inner = self.inner.write().await;
         // Mark before mutation: partial/failed writes still require a barrier.
         self.dirty.store(true, Ordering::Relaxed);
+        // A full zero write explicitly defines the contents, even if a
+        // lower layer has data. Never guess allocation from a file deletion.
+        // Keep small writes on the buffered path to avoid per-page fsync.
+        if cfg!(target_os = "macos") && self.hybrid && data.len() >= 65536
+            && offset.is_multiple_of(4096) && data.len().is_multiple_of(4096)
+            && data.iter().all(|&byte| byte == 0)
+        {
+            inner.drain().await?;
+            return inner.discard(offset, data.len() as u64).await;
+        }
         if start == offset && end == offset + data.len() as u64 {
             ensure!(
                 inner.write_at(offset, data).await? == data.len(),
@@ -475,6 +489,41 @@ impl BlockImage {
     }
     pub fn discard(&self, _offset: u64, _len: u64) -> Result<()> {
         bail!("ENOTSUP: discard is not validated")
+    }
+    /// Accept only device-provided free logical sectors. The caller must
+    /// serialize overlapping requests until completion. A backend error can
+    /// leave a prefix discarded, but an invalid range never modifies data.
+    pub async fn unmap_blocks(&self, first: u64, count: u64) -> Result<()> {
+        if !self.writable {
+            return Err(std::io::Error::from_raw_os_error(libc::EROFS).into());
+        }
+        let sector = u64::from(self.geometry.logical_block_size);
+        let capacity = self.geometry.virtual_size / sector;
+        ensure!(first <= capacity && count <= capacity - first, "UNMAP beyond capacity");
+        let mut offset = first * sector;
+        let end = offset + count * sector;
+        if let Some(packed) = &self.packed {
+            while offset < end {
+                let len = (end - offset).min(MAX_IO as u64);
+                packed.discard(offset, len).await?;
+                offset += len;
+            }
+        } else {
+            let mut inner = self.inner.write().await;
+            if !self.hybrid {
+                return Err(std::io::Error::from_raw_os_error(libc::ENOTSUP).into());
+            }
+            if offset < end {
+                self.dirty.store(true, Ordering::Relaxed);
+                inner.drain().await?;
+                while offset < end {
+                    let len = (end - offset).min(MAX_IO as u64);
+                    inner.discard(offset, len).await?;
+                    offset += len;
+                }
+            }
+        }
+        Ok(())
     }
     /// Explicit discard for packed and experimental VDO uppers.
     /// The legacy synchronous API stays unsupported.

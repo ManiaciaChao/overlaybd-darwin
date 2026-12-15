@@ -202,6 +202,7 @@ struct State {
     closing: bool,
     active: BTreeSet<u64>,
     next_io: u64,
+    unmapping: Option<u64>,
 }
 struct ActiveIo<'a> {
     engine: &'a Engine,
@@ -223,6 +224,9 @@ impl Drop for ActiveIo<'_> {
     fn drop(&mut self) {
         let mut state = self.engine.state.lock().unwrap();
         state.active.remove(&self.sequence);
+        if state.unmapping == Some(self.sequence) {
+            state.unmapping = None;
+        }
         self.engine.ready.notify_all();
     }
 }
@@ -253,6 +257,7 @@ impl Engine {
                 closing: false,
                 active: BTreeSet::new(),
                 next_io: 0,
+                unmapping: None,
             }),
             ready: Condvar::new(),
             attachment: None,
@@ -273,11 +278,23 @@ impl Engine {
         Ok(s)
     }
     fn begin_io(&self)->Result<ActiveIo<'_>> {
+        self.admit_io(false)
+    }
+    // Block later I/O only on this image. The lease also pins the generation
+    // across the entire discard, including its wait for earlier submissions.
+    fn admit_io(&self, unmap: bool) -> Result<ActiveIo<'_>> {
         let mut s = self.state()?;
+        while s.unmapping.is_some() || s.frozen {
+            s = self.ready.wait(s).map_err(|_| anyhow::anyhow!("poisoned engine"))?;
+            ensure!(!s.closed && !s.closing, "closed engine");
+        }
         let image = s.image.as_ref().context("closed engine")?.clone();
         let sequence = s.next_io;
         s.next_io = sequence.checked_add(1).context("engine I/O sequence overflow")?;
         s.active.insert(sequence);
+        if unmap {
+            s.unmapping = Some(sequence);
+        }
         Ok(ActiveIo { engine: self, image, sequence })
     }
     pub fn read(&self,offset:u64,dst:&mut[u8])->Result<usize> {
@@ -381,6 +398,7 @@ impl Engine {
                 closing: false,
                 active: BTreeSet::new(),
                 next_io: 0,
+                unmapping: None,
             }),
             ready: Condvar::new(),
             attachment: Some(a),
@@ -614,6 +632,17 @@ pub unsafe extern "C" fn obd_write(
         Ok(())
     })
 }
+/// For an ordered block backend only. FSKit raw-file writes do not
+/// identify freed sectors. Keep one I/O lease across all internal chunks.
+#[no_mangle]
+pub extern "C" fn obd_unmap_blocks(id: u64, first: u64, count: u64) -> i32 {
+    ffi(|| {
+        let engine = handle(id)?;
+        let io = engine.admit_io(true)?;
+        io.wait_preceding()?;
+        runtime().block_on(io.image.unmap_blocks(first, count))
+    })
+}
 /// Experimental explicit range discard. FSKit/DiskImages does not currently
 /// forward guest filesystem TRIM through the raw-file bridge.
 #[no_mangle]
@@ -640,6 +669,9 @@ pub extern "C" fn obd_close(id: u64) -> i32 {
 mod tests {
     use super::*;
     fn setup() -> (tempfile::TempDir, Arc<Engine>) {
+        setup_codec("none", 512)
+    }
+    fn setup_codec(codec: &str, sector: u32) -> (tempfile::TempDir, Arc<Engine>) {
         let t = tempfile::tempdir().unwrap();
         let dir = t.path();
         for name in ["uppers", "layers", "operations"] {
@@ -648,12 +680,13 @@ mod tests {
         let upper = uuid::Uuid::new_v4().to_string();
         let geometry = Geometry {
             virtual_size: 1024 * 1024,
-            logical_block_size: 512,
+            logical_block_size: sector,
         };
         runtime()
-            .block_on(BlockImage::create_upper(
+            .block_on(BlockImage::create_upper_compressed(
                 &dir.join("uppers").join(&upper),
                 geometry,
+                codec,
             ))
             .unwrap();
         atomic_json(
@@ -672,6 +705,58 @@ mod tests {
         .unwrap();
         let e = Engine::local(dir, true).unwrap();
         (t, e)
+    }
+    #[test]
+    fn unmap_orders_both_sides_without_blocking_another_image() {
+        let (_t, e) = setup_codec("packed-lz4", 512);
+        let (_other, peer) = setup();
+        let earlier = e.begin_io().unwrap();
+        let id = 9018;
+        handles().lock().unwrap().insert(id, e.clone());
+        let discard = std::thread::spawn(move || obd_unmap_blocks(id, 0, 1));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while e.state.lock().unwrap().unmapping.is_none() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let later = e.clone();
+        let write = std::thread::spawn(move || later.write(0, &[23; 512]));
+        peer.write(0, &[44; 512]).unwrap();
+        assert!(!discard.is_finished());
+        drop(earlier);
+        assert_eq!(discard.join().unwrap(), 0);
+        write.join().unwrap().unwrap();
+        let mut data = [0; 512];
+        e.read(0, &mut data).unwrap();
+        assert_eq!(data, [23; 512]);
+        peer.read(0, &mut data).unwrap();
+        assert_eq!(data, [44; 512]);
+        assert_eq!(obd_close(id), 0);
+        peer.close().unwrap();
+    }
+    #[test]
+    fn abi_unmap_is_sector_based_and_preserves_neighbours() {
+        let id = 9017;
+        for (codec, sector) in [("packed-lz4", 512), ("packed-lz4", 4096), ("none", 512), ("none", 4096)] {
+            let (t, e) = setup_codec(codec, sector);
+            handles().lock().unwrap().insert(id, e.clone());
+            let n = sector as usize;
+            let mut expected = vec![91; n * 3];
+            e.write(0, &expected).unwrap();
+            assert_eq!(obd_unmap_blocks(id, 1, u64::MAX), libc::EINVAL);
+            assert_eq!(obd_unmap_blocks(id, 1, 1), 0);
+            assert_eq!(obd_flush(id), 0);
+            assert_eq!(obd_close(id), 0);
+            assert_ne!(obd_unmap_blocks(id, 0, 1), 0);
+            let ro = Engine::local(t.path(), false).unwrap();
+            handles().lock().unwrap().insert(id, ro.clone());
+            assert_eq!(obd_unmap_blocks(id, 0, 1), libc::EROFS);
+            expected[n..2 * n].fill(0);
+            let mut actual = vec![0; expected.len()];
+            assert_eq!(ro.read(0, &mut actual).unwrap(), actual.len());
+            assert_eq!(actual, expected);
+            assert_eq!(obd_close(id), 0);
+        }
     }
     #[test]
     fn optional_trace_preserves_io_results_and_writes_only_at_close() -> Result<()> {

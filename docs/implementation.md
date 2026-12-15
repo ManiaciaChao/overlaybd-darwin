@@ -94,3 +94,33 @@ lengths, and host-allocated bytes. Sampling is not atomic during active writes.
 It does not infer free space inside APFS, APFS clone sharing, or the space that
 deletion will release. See [HTTP CAS](http-cas.md) for remote transfers, integrity
 checks, and offline behavior.
+
+### Reclaiming private blocks on macOS
+
+The ordered runtime entry point `obd_unmap_blocks` accepts logical sectors for
+packed and uncompressed hybrid uppers. A caller must own the block device queue
+and know the exact free sectors. The hybrid path drains writeback, records
+zero mappings that mask the lower layers, syncs the index, then asks the local
+upper to release fully covered filesystem blocks. Errors can leave a prefix
+discarded. Allocation can remain high due to small extents or APFS sharing.
+
+The macOS hybrid write path can also replace a 4 KiB aligned, all-zero write of
+at least 64 KiB with zero mappings. This does not discover deleted files.
+DiskImages mounted through the current raw FSKit adapter supplies no ordered
+free-sector notification. Never derive a live discard from a past extent map.
+The extension statically links the runtime. Replacing only the control daemon
+does not replace this data path.
+
+Run the ignored macOS probes with a disposable host APFS output cache and at
+least 16 GiB free. The host test writes 10 GiB and reads it back after UNMAP.
+It measures host free bytes while the image is still present.
+
+```sh
+OBD_PROBE_CACHE="$HOME/Library/Caches" cargo test --locked --offline -p obd-core-adapter --test reclaim -- --include-ignored --test-threads=1 --nocapture
+```
+
+With the development CLIs built and an enabled FSKit extension, run
+`python3 tests/integration/overlaybd-diskimages/delete_probe.py` to measure
+unlink and detach separately. This exercises the installed extension. It
+seeds a fresh image, checks ownership and counts markers in disposable random
+data. The diagnostic reports observed values even when no space is released.
